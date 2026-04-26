@@ -2,12 +2,12 @@
 """Download arxiv source, ask an OpenRouter model for a Beamer presentation,
 and pack the result into an Overleaf-uploadable zip.
 
+If arxiv has no TeX source (PDF-only), fall back to MinerU's PDF -> Markdown
+API and feed the parsed markdown to the model instead.
+
 Env:
     OPENROUTER_API_KEY (required)
-
-Usage:
-    arxiv_to_beamer.py <arxiv_id_or_url> [--output PATH] [--model NAME]
-                       [--language LANG] [--keep-source] [--max-chars N]
+    MINERU_API_TOKEN   (optional; required for PDF-only fallback)
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -36,6 +37,10 @@ USER_AGENT = "Mozilla/5.0 (compatible; arxiv-beamer-skill/1.0; +https://arxiv.or
 
 DEFAULT_MODEL = "anthropic/claude-sonnet-4.5"
 DEFAULT_MAX_CHARS = 200_000
+
+MINERU_API_BASE = "https://mineru.net/api/v4"
+MINERU_DEFAULT_TIMEOUT = 900  # seconds to wait for parsing
+MINERU_POLL_INTERVAL = 8
 
 
 def parse_arxiv_id(raw: str) -> str:
@@ -104,6 +109,136 @@ def download_source(arxiv_id: str, work_dir: Path) -> Path | None:
     if not list(src_dir.rglob("*.tex")):
         return None
     return src_dir
+
+
+def parse_pdf_with_mineru(
+    arxiv_id: str,
+    work_dir: Path,
+    token: str,
+    timeout: int = MINERU_DEFAULT_TIMEOUT,
+) -> tuple[str, Path] | None:
+    """Submit the arxiv PDF URL to MinerU and return (markdown_text, extracted_dir).
+
+    Returns None on any failure. The returned markdown is concatenated from
+    every .md file in the result archive, each prefixed with a FILE marker.
+    """
+    pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
+    submit_body = json.dumps(
+        {
+            "url": pdf_url,
+            "is_ocr": False,
+            "enable_formula": True,
+            "enable_table": True,
+            "language": "en",
+            "model_version": "v2",
+        }
+    ).encode("utf-8")
+
+    submit_req = urllib.request.Request(
+        f"{MINERU_API_BASE}/extract/task",
+        data=submit_body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(submit_req, timeout=60) as resp:
+            payload = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")
+        print(f"MinerU submit HTTP {e.code}: {detail}", file=sys.stderr)
+        return None
+    except urllib.error.URLError as e:
+        print(f"MinerU network error: {e.reason}", file=sys.stderr)
+        return None
+
+    if payload.get("code") not in (0, "0", 200):
+        print(f"MinerU submit rejected: {payload}", file=sys.stderr)
+        return None
+
+    task_id = (payload.get("data") or {}).get("task_id")
+    if not task_id:
+        print(f"MinerU response missing task_id: {payload}", file=sys.stderr)
+        return None
+    print(f"    submitted MinerU task {task_id}; polling ...", file=sys.stderr)
+
+    deadline = time.time() + timeout
+    zip_url: str | None = None
+    last_state = ""
+    while time.time() < deadline:
+        poll_req = urllib.request.Request(
+            f"{MINERU_API_BASE}/extract/task/{task_id}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(poll_req, timeout=60) as r:
+                poll_payload = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            print(f"MinerU poll HTTP {e.code}; retrying ...", file=sys.stderr)
+            time.sleep(MINERU_POLL_INTERVAL)
+            continue
+        except urllib.error.URLError as e:
+            print(f"MinerU poll network error: {e.reason}; retrying ...", file=sys.stderr)
+            time.sleep(MINERU_POLL_INTERVAL)
+            continue
+
+        data = poll_payload.get("data") or {}
+        state = str(data.get("state", "")).lower()
+        if state != last_state:
+            print(f"    MinerU state: {state or '(unknown)'}", file=sys.stderr)
+            last_state = state
+        if state == "done":
+            zip_url = data.get("full_zip_url") or data.get("zip_url")
+            break
+        if state in {"failed", "fail", "error"}:
+            err = data.get("err_msg") or poll_payload
+            print(f"MinerU task failed: {err}", file=sys.stderr)
+            return None
+        time.sleep(MINERU_POLL_INTERVAL)
+
+    if not zip_url:
+        print(f"MinerU task did not finish within {timeout}s", file=sys.stderr)
+        return None
+
+    print(f"    downloading MinerU result archive ...", file=sys.stderr)
+    try:
+        zip_bytes, _ = http_get(zip_url, timeout=180)
+    except urllib.error.URLError as e:
+        print(f"MinerU result download failed: {e}", file=sys.stderr)
+        return None
+
+    extract_dir = work_dir / "mineru_out"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = work_dir / "mineru.zip"
+    zip_path.write_bytes(zip_bytes)
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(extract_dir)
+    except zipfile.BadZipFile:
+        print("MinerU result is not a valid zip", file=sys.stderr)
+        return None
+
+    md_files = sorted(extract_dir.rglob("*.md"))
+    if not md_files:
+        print("MinerU result contains no markdown", file=sys.stderr)
+        return None
+
+    parts: list[str] = []
+    for md in md_files:
+        try:
+            text = md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = md.relative_to(extract_dir)
+        parts.append(f"\n\n===== FILE: {rel} =====\n{text}\n")
+    return "".join(parts), extract_dir
 
 
 def _file_priority(p: Path) -> tuple[int, str]:
@@ -233,9 +368,20 @@ def make_overleaf_zip(files: dict[str, str], zip_path: Path) -> None:
             zf.writestr(safe, content)
 
 
-def build_prompt(arxiv_id: str, language: str, source_text: str) -> str:
+def build_prompt(
+    arxiv_id: str, language: str, source_text: str, source_kind: str = "latex"
+) -> str:
+    if source_kind == "markdown":
+        source_label = (
+            "由 MinerU 从 PDF 解析出的 Markdown 内容（公式与表格已尽量保留，"
+            "可能含有少量 OCR 噪声，请理解性地阅读）"
+        )
+        section_banner = "ARXIV PDF MARKDOWN"
+    else:
+        source_label = "LaTeX 源文件内容"
+        section_banner = "ARXIV SOURCE"
     return (
-        f"以下是 arxiv 论文 {arxiv_id} 的 LaTeX 源文件内容，"
+        f"以下是 arxiv 论文 {arxiv_id} 的{source_label}，"
         f"帮我做一个 beamer 来介绍一下这个研究工作。\n\n"
         f"要求：\n"
         f"1. 使用 {language} 撰写所有 slides 内容。\n"
@@ -252,9 +398,9 @@ def build_prompt(arxiv_id: str, language: str, source_text: str) -> str:
         f"   ===== FILE: references.bib =====\n"
         f"   <文件内容>\n"
         f"7. 至少要输出 main.tex；如果引用了文献，再附带 references.bib。\n\n"
-        f"================ ARXIV SOURCE BEGIN ================\n"
+        f"================ {section_banner} BEGIN ================\n"
         f"{source_text}\n"
-        f"================ ARXIV SOURCE END ================\n"
+        f"================ {section_banner} END ================\n"
     )
 
 
@@ -265,9 +411,14 @@ def main() -> int:
     ap.add_argument("--model", "-m", default=DEFAULT_MODEL, help="OpenRouter model id")
     ap.add_argument("--language", "-l", default="中文", help="slide language hint")
     ap.add_argument("--keep-source", action="store_true",
-                    help="also copy the extracted arxiv source next to the zip")
+                    help="also copy the extracted arxiv source / MinerU output "
+                         "next to the zip")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
                     help="max chars of source to send to the model")
+    ap.add_argument("--mineru-timeout", type=int, default=MINERU_DEFAULT_TIMEOUT,
+                    help="seconds to wait for MinerU PDF parsing (PDF-only fallback)")
+    ap.add_argument("--no-mineru-fallback", action="store_true",
+                    help="do not fall back to MinerU when arxiv has no TeX source")
     args = ap.parse_args()
 
     api_key = os.environ.get("OPENROUTER_API_KEY")
@@ -283,25 +434,56 @@ def main() -> int:
         work = Path(td)
         print(f"==> Fetching arxiv source for {arxiv_id} ...")
         src_dir = download_source(arxiv_id, work)
-        if src_dir is None:
-            print(f"ERROR: arxiv {arxiv_id} has no downloadable TeX source "
-                  f"(PDF-only or withdrawn).", file=sys.stderr)
-            return 2
 
-        n_tex = sum(1 for _ in src_dir.rglob("*.tex"))
-        n_bib = sum(1 for _ in src_dir.rglob("*.bib"))
-        print(f"    found {n_tex} .tex file(s), {n_bib} .bib file(s)")
+        source_text: str
+        source_kind: str
+        if src_dir is not None:
+            n_tex = sum(1 for _ in src_dir.rglob("*.tex"))
+            n_bib = sum(1 for _ in src_dir.rglob("*.bib"))
+            print(f"    found {n_tex} .tex file(s), {n_bib} .bib file(s)")
+            if args.keep_source:
+                keep_dir = out_zip.parent / f"{safe_id}-source"
+                if keep_dir.exists():
+                    shutil.rmtree(keep_dir)
+                shutil.copytree(src_dir, keep_dir)
+                print(f"    copied source -> {keep_dir}")
+            print(f"==> Building prompt from LaTeX source (cap {args.max_chars} chars) ...")
+            source_text = collect_source(src_dir, args.max_chars)
+            source_kind = "latex"
+        else:
+            print("    no TeX source on arxiv (PDF-only or withdrawn).")
+            if args.no_mineru_fallback:
+                print("ERROR: --no-mineru-fallback set; aborting.", file=sys.stderr)
+                return 2
+            mineru_token = os.environ.get("MINERU_API_TOKEN")
+            if not mineru_token:
+                print("ERROR: arxiv has no TeX source and MINERU_API_TOKEN is "
+                      "not set; cannot fall back to PDF parsing.", file=sys.stderr)
+                return 2
+            print(f"==> Falling back to MinerU PDF parsing for {arxiv_id} ...")
+            result = parse_pdf_with_mineru(
+                arxiv_id, work, mineru_token, timeout=args.mineru_timeout
+            )
+            if result is None:
+                print("ERROR: MinerU PDF parsing failed.", file=sys.stderr)
+                return 2
+            md_text, mineru_dir = result
+            md_count = sum(1 for _ in mineru_dir.rglob("*.md"))
+            print(f"    MinerU returned {md_count} markdown file(s), "
+                  f"{len(md_text)} chars total")
+            if args.keep_source:
+                keep_dir = out_zip.parent / f"{safe_id}-mineru"
+                if keep_dir.exists():
+                    shutil.rmtree(keep_dir)
+                shutil.copytree(mineru_dir, keep_dir)
+                print(f"    copied MinerU output -> {keep_dir}")
+            if len(md_text) > args.max_chars:
+                md_text = md_text[: args.max_chars] + "\n[... truncated ...]\n"
+            print(f"==> Building prompt from MinerU markdown (cap {args.max_chars} chars) ...")
+            source_text = md_text
+            source_kind = "markdown"
 
-        if args.keep_source:
-            keep_dir = out_zip.parent / f"{safe_id}-source"
-            if keep_dir.exists():
-                shutil.rmtree(keep_dir)
-            shutil.copytree(src_dir, keep_dir)
-            print(f"    copied source -> {keep_dir}")
-
-        print(f"==> Building prompt (cap {args.max_chars} chars) ...")
-        source_text = collect_source(src_dir, args.max_chars)
-        prompt = build_prompt(arxiv_id, args.language, source_text)
+        prompt = build_prompt(arxiv_id, args.language, source_text, source_kind)
 
         print(f"==> Calling OpenRouter (model={args.model}) ...")
         response = call_openrouter(prompt, args.model, api_key)
